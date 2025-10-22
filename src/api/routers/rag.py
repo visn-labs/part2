@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import os
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, model_validator, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..dependencies import (
@@ -12,6 +12,14 @@ from ..dependencies import (
     get_storage,
     get_vector_index,
 )
+
+async def _load_camera_metadata(camera_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    storage = get_storage()
+    frames = await storage.get_camera_frames(camera_id)
+    if not frames:
+        frames = await storage.list_keyframes(camera_id)
+    metadata_map = _build_metadata_map(frames)
+    return frames, metadata_map
 
 router = APIRouter()
 
@@ -153,9 +161,7 @@ async def _select_top_camera_frames(
     camera_id: str,
     max_frames: Optional[int] = None,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    storage = get_storage()
-    frames = await storage.list_keyframes(camera_id)
-    frame_catalog = _build_metadata_map(frames)
+    frames, frame_catalog = await _load_camera_metadata(camera_id)
     sortable: List[Tuple[str, float, float, Dict[str, Any]]] = []
     for frame in frames:
         frame_id = _normalize_frame_id(frame)
@@ -187,35 +193,14 @@ async def _select_top_camera_frames(
     return frame_ids, metadata_map, frames
 
 
-async def _collect_metadata_for_ids(camera_id: str, frame_ids: List[str]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    storage = get_storage()
-    frames = await storage.list_keyframes(camera_id)
-    metadata_map = _build_metadata_map(frames)
-    subset: Dict[str, Dict[str, Any]] = {}
-    for fid in frame_ids:
-        if fid in metadata_map:
-            subset[fid] = metadata_map[fid]
-    missing = [fid for fid in frame_ids if fid not in subset]
-    for fid in missing:
-        try:
-            meta = await storage.get_metadata(camera_id, fid)
-        except Exception:
-            meta = None
-        if meta:
-            if isinstance(meta, dict):
-                entry: Dict[str, Any] = dict(meta)
-            else:
-                entry = {"raw": meta}
-            entry["id"] = fid
-            subset[fid] = entry
-    return subset, frames
-
-
 @router.post("/summarize")
 async def summarize_camera(req: CameraSummaryRequest):
-    keyframe_ids, metadata_map, all_frames = await _select_top_camera_frames(req.camera_id)
+    # Phi-4 API has a limit of 5 images per request
+    keyframe_ids, metadata_map, all_frames = await _select_top_camera_frames(req.camera_id, max_frames=5)
     if not keyframe_ids:
         raise HTTPException(status_code=404, detail=f"No keyframes available for camera {req.camera_id}")
+    store = get_metadata_store()
+    store[req.camera_id] = metadata_map
     pipeline = get_rag_pipeline()
     try:
         result = await pipeline.answer_with_video(
@@ -245,22 +230,50 @@ async def summarize_camera(req: CameraSummaryRequest):
 
 @router.post("/reason")
 async def reason_camera(req: CameraReasoningRequest):
-    retrieval_query = req.user_query
+    frames, metadata_map = await _load_camera_metadata(req.camera_id)
+    if not frames:
+        raise HTTPException(status_code=404, detail=f"No keyframes available for camera {req.camera_id}")
+
+    store = get_metadata_store()
+    if frames:
+        store[req.camera_id] = metadata_map
+
+    vector_entries: List[Tuple[str, List[float]]] = []
+    for frame in frames:
+        fid = _normalize_frame_id(frame)
+        if not fid:
+            continue
+        embedding = frame.get("embedding") or frame.get("embeddings")
+        if isinstance(embedding, list) and embedding:
+            try:
+                vector_entries.append((fid, [float(x) for x in embedding]))
+            except (TypeError, ValueError):
+                continue
+
     index = get_vector_index(req.camera_id)
-    raw_results = index.search_by_text(retrieval_query, top_k=REASONING_SEARCH_LIMIT)
-    keyframe_ids = [r["id"] for r in raw_results]
-    metadata_map: Dict[str, Dict[str, Any]]
-    all_frames: List[Dict[str, Any]]
-    strategy = "semantic-search"
-    if keyframe_ids:
-        metadata_map, all_frames = await _collect_metadata_for_ids(req.camera_id, keyframe_ids)
-        if not metadata_map:
-            # fall back to score ordering if semantic search lacks metadata coverage
-            keyframe_ids, metadata_map, all_frames = await _select_top_camera_frames(req.camera_id)
-            strategy = "azure-score-top"
+    index.clear()
+    keyframe_ids: List[str] = []
+    raw_results: List[Dict[str, Any]] = []
+    strategy = "render-semantic"
+    if vector_entries:
+        index.extend(vector_entries)
+        embedding_dim = len(vector_entries[0][1])
+        search_hits = index.search_by_text(req.user_query, top_k=REASONING_SEARCH_LIMIT, dimension=embedding_dim)
+        seen: set[str] = set()
+        for item in search_hits:
+            fid = item.get("id")
+            if fid and fid in metadata_map and fid not in seen:
+                seen.add(fid)
+                keyframe_ids.append(fid)
+        raw_results = [dict(item) for item in search_hits]
+
+    if not keyframe_ids:
+        keyframe_ids, metadata_map, frames = await _select_top_camera_frames(req.camera_id)
+        strategy = "score-fallback"
     else:
-        keyframe_ids, metadata_map, all_frames = await _select_top_camera_frames(req.camera_id)
-        strategy = "azure-score-top"
+        metadata_map = {fid: metadata_map.get(fid, {}) for fid in keyframe_ids}
+    store[req.camera_id] = metadata_map
+    all_frames = frames
     if not keyframe_ids:
         raise HTTPException(status_code=404, detail=f"No keyframes available for camera {req.camera_id}")
     pipeline = get_rag_pipeline()
@@ -284,10 +297,14 @@ async def reason_camera(req: CameraReasoningRequest):
         "retrieval": {
             "camera_id": req.camera_id,
             "strategy": strategy,
-            "query": retrieval_query,
+            "query": req.user_query,
             "total_available": len(all_frames),
             "selected": _build_retrieval_records(keyframe_ids, metadata_map),
-            "candidates": raw_results if strategy == "semantic-search" else None,
+            "candidates": raw_results if strategy == "render-semantic" else None,
         },
-        "scoring": _build_scoring_summary(keyframe_ids, metadata_map, raw_results if strategy == "semantic-search" else None),
+        "scoring": _build_scoring_summary(
+            keyframe_ids,
+            metadata_map,
+            raw_results if strategy == "render-semantic" else None,
+        ),
     }

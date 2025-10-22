@@ -19,14 +19,13 @@ This project intentionally does NOT import code from `project_insights_v0`.
 
 ## Quick Start
 
-Set environment variables (either `AZURE_BLOB_CONNECTION_STRING` or legacy `azure_storage_connection_string` will be detected):
+Set the minimal environment variables:
 ```
-AZURE_BLOB_CONNECTION_STRING=... # or use SAS URL pattern
-# (legacy alternative)
-# azure_storage_connection_string=...
-AZURE_BLOB_CONTAINER=keyframes
-AZURE_METADATA_CONTAINER=metadata
-PHI4_ENDPOINT=http://localhost:8001/v1/chat/completions  # placeholder
+AZURE_BLOB_CONNECTION_STRING=...   # required for Azure Blob access
+AZURE_BLOB_CONTAINER=keyframes      # container that holds keyframes + metadata
+AZURE_PHI_ENDPOINT=https://<your-azure-ai-domain>/models/chat/completions?api-version=2024-05-01-preview
+AZURE_PHI_API_KEY=your-azure-phi-key
+RENDER_BACKEND_BASE_URL=https://insights-backend-p32b.onrender.com/api
 ```
 Install:
 ```
@@ -52,81 +51,32 @@ Azure container layout (logical):
 ```
 Local fallback mimics the same structure under the base path.
 
-### Flexible Prefix & Metadata Subdirectory Support
-
-Some deployments store all videos beneath a fixed prefix (e.g. `video-keyframes/`) and may name the image / metadata folders differently (`images`, `metadata`, etc.). The storage layer supports:
-
-- `AZURE_KEYFRAME_PREFIX`: inserted before `<video_id>` when building blob paths.
-- `AZURE_METADATA_SUBDIRS`: ordered, comma-separated list of subdirectory names to probe for metadata JSON (first match wins).
-
-Expected image lookup now prefers `images/` (falls back to `keyframes/`). Metadata lookup tries `metadata/` first by default.
-
 ## Environment Variables
+
+Only five variables remain in use:
 
 | Name | Purpose | Default |
 |------|---------|---------|
-| `AZURE_BLOB_CONNECTION_STRING` | Azure Blob connection string (primary) | — |
-| `AZURE_STORAGE_CONNECTION_STRING` | Legacy alternate variable name | — |
-| `AZURE_BLOB_CONTAINER` | Container hosting the hierarchy | `keyframes` |
-| `AZURE_METADATA_CONTAINER` | Separate metadata container (rare when prefix used) | `metadata` |
-| `AZURE_KEYFRAME_PREFIX` | Static path segment before `<video_id>` | (empty) |
-| `AZURE_IMAGE_SUBDIRS` | Candidate per‑video image folders (searched in order) | `images,keyframes` |
-| `AZURE_METADATA_SUBDIRS` | Candidate per‑video metadata folders (searched in order) | `metadata,keyframes_metadata` |
-| `AZURE_KEYFRAME_VIDEO_ROOT` | Optional folder inserted between prefix and `<video_id>` | `keyframes` |
-| `PHI4_ENDPOINT` | VLM chat completion endpoint | `http://localhost:8001/v1/chat/completions` |
+| `AZURE_BLOB_CONNECTION_STRING` | Azure Blob connection string | — |
+| `AZURE_BLOB_CONTAINER` | Container hosting keyframes + metadata | `keyframes` |
+| `AZURE_PHI_ENDPOINT` | Azure-hosted Phi-4 chat completions endpoint | — |
+| `AZURE_PHI_API_KEY` | API key for the Phi endpoint | — |
+| `RENDER_BACKEND_BASE_URL` | Render metadata API base (optional but recommended) | — |
 
-### Your Current Azure Layout
+### Azure Layout Expectations
 
-Container: `insights1159338568`
-
-Inside it you reported a structure:
+The storage layer assumes the container follows the layout below:
 
 ```
-insights1159338568/
-  video-keyframes/
-    my_video_001/
-      images/
-        0001.jpg
-        0002.jpg
-      metadata/
-        0001.json
-        0002.json
+<container>/
+  <video_id>/
+    images/
+      <frame_id>.jpg
+    metadata/
+      <frame_id>.json   # JSON must contain an `embedding: list[float]`
 ```
 
-Set minimal environment (images + metadata in separate subfolders inside unified container/prefix):
-```
-AZURE_BLOB_CONNECTION_STRING=... (your connection string)
-AZURE_BLOB_CONTAINER=insights1159338568
-AZURE_KEYFRAME_PREFIX=video-keyframes
-AZURE_KEYFRAME_VIDEO_ROOT=keyframes
-AZURE_IMAGE_SUBDIRS=images,keyframes
-AZURE_METADATA_SUBDIRS=metadata,keyframes_metadata
-```
-
-With these variables, metadata fetch attempts (for frame `0001`):
-1. `video-keyframes/keyframes/my_video_001/metadata/0001.json`
-2. `video-keyframes/keyframes/my_video_001/keyframes_metadata/0001.json`
-
-Image fetch attempts:
-1. `video-keyframes/keyframes/my_video_001/images/0001.jpg`
-2. `video-keyframes/keyframes/my_video_001/keyframes/0001.jpg`
-
-If your actual layout is `keyframes/my_video_001/images` & `metadata` at the container root, set:
-```
-AZURE_KEYFRAME_PREFIX=
-AZURE_KEYFRAME_VIDEO_ROOT=keyframes
-AZURE_IMAGE_SUBDIRS=images
-AZURE_METADATA_SUBDIRS=metadata
-```
-To remove the intermediate `keyframes` folder entirely (video folder sits directly beneath the prefix/container), export `AZURE_KEYFRAME_VIDEO_ROOT=`.
-
-### Aggregated Metadata Files
-
-If a subfolder holds a single JSON like `metadata.json` containing all frames (either an array, a map of id->record, or wrapped in `{ "frames": [...] }`), the storage layer loads it once and serves per-frame lookups from memory. Override names with:
-```
-AZURE_METADATA_AGGREGATES=metadata.json,index.json,frames.json
-```
-The first existing file is cached per video.
+`AzureKeyframeStorage` searches `images/` for JPEG keyframes and `metadata/` (falling back to `keyframes_metadata/`) for metadata JSON. Custom layouts now require code changes rather than environment overrides.
 
 ### Verification Steps
 
@@ -137,7 +87,7 @@ The first existing file is cached per video.
 5. Index any additional metadata via POST `/metadata/index` if needed for search.
 6. Invoke `/rag/summarize` or `/rag/reason` for downstream prompting, depending on the use case.
 
-If a 404 occurs on metadata, confirm the JSON filename matches the frame id and that it exists in one of the subdirs specified in `AZURE_METADATA_SUBDIRS`.
+If a 404 occurs on metadata, confirm the JSON filename matches the frame id and that the file lives under the expected `metadata/` folder for that video.
 
 ## Endpoints (Video-Scoped)
 

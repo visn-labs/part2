@@ -1,5 +1,5 @@
-"""Quick diagnostic script to verify that environment variable driven
-path logic for keyframes & metadata resolves as expected.
+"""Quick diagnostic script to verify that keyframe and metadata path
+logic resolves as expected with the current storage configuration.
 
 Usage (after setting env vars):
   python -m scripts.check_storage_layout --video-id my_video_001 --frame-id 0001
@@ -14,15 +14,10 @@ Optional:
   --list-aggregate  : show summary of aggregated metadata keys if loaded
   --dry-run         : only print the candidate paths (no network/file reads)
 
-Environment variables of interest:
-  AZURE_BLOB_CONNECTION_STRING / AZURE_STORAGE_CONNECTION_STRING
-  AZURE_BLOB_CONTAINER
-    AZURE_KEYFRAME_PREFIX
-    AZURE_KEYFRAME_VIDEO_ROOT
-    AZURE_IMAGE_SUBDIRS
-    AZURE_METADATA_SUBDIRS
-  AZURE_METADATA_AGGREGATES
-  LOCAL_KEYFRAMES_PATH (for local fallback)
+Environment variables of interest (minimal set):
+    AZURE_BLOB_CONNECTION_STRING
+    AZURE_BLOB_CONTAINER
+    RENDER_BACKEND_BASE_URL (optional for Render metadata fallback)
 """
 from __future__ import annotations
 import argparse
@@ -33,18 +28,18 @@ from typing import List
 from src.storage.azure_client import AzureKeyframeStorage, LocalKeyframeStorage, BlobServiceClient  # type: ignore
 
 
-def build_candidate_paths(video_id: str, frame_id: str) -> dict:
-    prefix = (os.getenv("AZURE_KEYFRAME_PREFIX") or "").strip("/")
-    image_subdirs = [p.strip() for p in (os.getenv("AZURE_IMAGE_SUBDIRS") or "images,keyframes").split(",") if p.strip()]
-    metadata_subdirs = [p.strip() for p in (os.getenv("AZURE_METADATA_SUBDIRS") or "metadata,keyframes_metadata").split(",") if p.strip()]
-    video_root = (os.getenv("AZURE_KEYFRAME_VIDEO_ROOT") or "keyframes").strip("/")
-    base_parts = []
+def build_candidate_paths(storage: AzureKeyframeStorage | LocalKeyframeStorage, video_id: str, frame_id: str) -> dict:
+    image_subdirs = list(storage.image_subdirs)
+    metadata_subdirs = list(storage.metadata_subdirs)
+    prefix = getattr(storage, "prefix", "")
+    video_root = getattr(storage, "video_root", "")
+    base_parts: List[str] = []
     if prefix:
         base_parts.append(prefix)
     if video_root:
         base_parts.append(video_root)
     base_parts.append(video_id)
-    base = "/".join(base_parts)
+    base = "/".join([part.strip("/") for part in base_parts if part])
     image_paths = [f"{base}/{sub}/{frame_id}.jpg" for sub in image_subdirs]
     metadata_paths = [f"{base}/{sub}/{frame_id}.json" for sub in metadata_subdirs]
     return {
@@ -95,25 +90,28 @@ def main():
 
     storage = AzureKeyframeStorage.from_env()
     is_local = isinstance(storage, LocalKeyframeStorage)
-    prefix = (os.getenv("AZURE_KEYFRAME_PREFIX") or "").strip("/")
-    video_root = (os.getenv("AZURE_KEYFRAME_VIDEO_ROOT") or "keyframes").strip("/")
+    prefix = getattr(storage, "prefix", "")
+    video_root = getattr(storage, "video_root", "")
 
     if args.find_frame:
         # Enumerate videos (local only; for Azure we would need a list API which we skip here)
         if not is_local:
             print("Global search (--find-frame) currently only supported in local mode.")
             sys.exit(3)
-        base_path = os.getenv("LOCAL_KEYFRAMES_PATH", "./data/keyframes")
+        base_path = getattr(storage, "base_path", "./data/keyframes")
         videos = _list_all_video_ids_local(base_path, prefix, video_root)
         print(f"Scanning {len(videos)} video(s) for frame '{target_frame}.jpg' (limit {args.limit})")
         import asyncio
-        found = []
+
+        found: List[tuple[str, bool, int]] = []
+
         async def scan():
             for vid in videos[:args.limit]:
                 img = await storage.get_keyframe(vid, target_frame)
                 if img:
                     meta = await storage.get_metadata(vid, target_frame)
                     found.append((vid, bool(meta), len(img)))
+
         asyncio.run(scan())
         if not found:
             print("Frame not located in scanned videos.")
@@ -126,7 +124,7 @@ def main():
         # single video probe
         video_id = args.video_id
         frame_id = target_frame
-        info = build_candidate_paths(video_id, frame_id)
+        info = build_candidate_paths(storage, video_id, frame_id)
         print("Base logical path:", info["base"])
         print("Configured video root:", info["video_root"] or "<none>")
         # Echo configured lists for clarity
@@ -148,6 +146,7 @@ def main():
         if args.dry_run:
             return 0
         import asyncio
+
         async def probe():
             img = await storage.get_keyframe(video_id, frame_id)
             meta = await storage.get_metadata(video_id, frame_id)
@@ -162,6 +161,7 @@ def main():
             if not img or not meta:
                 return 1
             return 0
+
         rc = asyncio.run(probe())
         if args.list_aggregate and hasattr(storage, "_aggregate_cache"):
             cache = getattr(storage, "_aggregate_cache", {})
